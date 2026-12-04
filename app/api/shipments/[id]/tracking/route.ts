@@ -45,19 +45,36 @@ export async function POST(
       );
     }
 
-    // Update ShipmentRequest + OrderItem dispositions in one transaction
-    await prisma.$transaction(async (tx) => {
-      // Mark shipment as SHIPPED
-      await tx.shipmentRequest.update({
-        where: { id: shipmentRequestId },
+    const normalizedTrackingUrl = trackingUrl || null;
+    const trackingChanged = await prisma.$transaction(async (tx) => {
+      // Claim a new tracking update atomically. Concurrent identical callbacks
+      // must not both update the shipment or send a tracking email.
+      const update = await tx.shipmentRequest.updateMany({
+        where: {
+          id: shipmentRequestId,
+          OR: [
+            { trackingNumber: null },
+            { trackingNumber: { not: trackingNumber } },
+            { trackingCarrier: null },
+            { trackingCarrier: { not: carrier } },
+            ...(normalizedTrackingUrl === null
+              ? [{ trackingUrl: { not: null } }]
+              : [
+                  { trackingUrl: null },
+                  { trackingUrl: { not: normalizedTrackingUrl } },
+                ]),
+          ],
+        },
         data: {
           status: "SHIPPED",
           trackingNumber,
           trackingCarrier: carrier,
-          trackingUrl: trackingUrl || null,
+          trackingUrl: normalizedTrackingUrl,
           shippedAt: new Date(),
         },
       });
+
+      if (update.count === 0) return false;
 
       // Mark all items as SHIPPED
       const orderItemIds = shipmentRequest.items.map((i) => i.orderItemId);
@@ -65,7 +82,12 @@ export async function POST(
         where: { id: { in: orderItemIds } },
         data: { disposition: ItemDisposition.SHIPPED },
       });
+      return true;
     });
+
+    if (!trackingChanged) {
+      return NextResponse.json({ success: true });
+    }
 
     console.log(
       `[Tracking] ✅ Shipment ${shipmentRequestId} marked SHIPPED — ${trackingNumber} (${carrier})`,
